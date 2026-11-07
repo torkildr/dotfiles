@@ -16,6 +16,7 @@
   velocity = !"git log --format='%ad' --date=format:'%Y-%m' | sort | uniq -c"
 [core]
   excludesfile = ~/.gitignore_global
+  hooksPath = ~/.githooks
   whitespace = trailing-space,-space-before-ta
 	pager = diff-so-fancy | less --tabs=4 -RFX
 [merge]

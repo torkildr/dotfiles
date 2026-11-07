@@ -11,3 +11,4 @@ tab-inherit-working-directory = false
 
 background-opacity = 0.98
 background-blur = macos-glass-clear
+macos-titlebar-style = tabs

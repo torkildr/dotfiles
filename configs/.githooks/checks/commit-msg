@@ -1,0 +1,8 @@
+#!/bin/sh
+#
+# Reject commit messages with a Co-Authored-By trailer.
+
+if grep -qiE '^[[:space:]]*co-authored-by:' "$1"; then
+  echo "commit-msg: Co-Authored-By trailers are not allowed; remove the line (or bypass with --no-verify)." >&2
+  exit 1
+fi
