@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# certchain - show the certificate chain a TLS server presents
+set -euo pipefail
+
+usage() {
+  cat <<EOF
+Usage: ${0##*/} [-p | -t] HOST[:PORT] | URL
+
+Show the certificate chain a TLS server presents.
+
+  (default)  subject and issuer of each cert in the chain
+  -p         full chain as PEM
+  -t         full decoded text of each cert
+  -h         show this help
+
+Examples:
+  ${0##*/} example.com
+  ${0##*/} example.com:8443
+  ${0##*/} https://example.com/some/path
+  ${0##*/} -p example.com > chain.pem
+EOF
+}
+
+mode=summary
+while getopts ":pth" opt; do
+  case $opt in
+    p) mode=pem ;;
+    t) mode=text ;;
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+[[ $# -eq 1 ]] || { usage >&2; exit 2; }
+
+# Accept a bare host, host:port, or a full URL
+target=$1
+target=${target#*://}   # strip scheme
+target=${target%%/*}    # strip path
+target=${target##*@}    # strip user@
+if [[ $target == *:* ]]; then
+  host=${target%:*}
+  port=${target##*:}
+else
+  host=$target
+  port=443
+fi
+
+# Avoid hanging forever on unresponsive hosts (gtimeout = coreutils on macOS)
+with_timeout() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10 "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout 10 "$@"
+  else
+    "$@"
+  fi
+}
+
+out=$(with_timeout openssl s_client -connect "$host:$port" -servername "$host" -showcerts \
+        </dev/null 2>/dev/null) || true
+
+pem=$(sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' <<<"$out")
+if [[ -z $pem ]]; then
+  echo "${0##*/}: no certificates received from $host:$port" >&2
+  exit 1
+fi
+
+case $mode in
+  summary)
+    # The "Certificate chain" section, minus OpenSSL 3's a:/v: lines
+    awk '/^Certificate chain/ {f=1; next}
+         /^---/ {if (f) exit}
+         f && !/^ *[av]:/' <<<"$out"
+    ;;
+  pem)
+    printf '%s\n' "$pem"
+    ;;
+  text)
+    openssl crl2pkcs7 -nocrl -certfile /dev/stdin <<<"$pem" \
+      | openssl pkcs7 -print_certs -text -noout
+    ;;
+esac
