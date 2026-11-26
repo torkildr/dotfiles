@@ -45,3 +45,12 @@
 	diffFilter = diff-so-fancy --patch
 [mailmap]
 	file = /Users/torkildr/.mailmap
+[credential "https://github.com"]
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential
+[credential "https://sqbu-github.cisco.com"]
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential

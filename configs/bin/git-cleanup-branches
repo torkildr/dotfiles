@@ -1,0 +1,481 @@
+#!/usr/bin/env bash
+# git-cleanup-branches: interactively delete local branches and worktrees.
+# Run as `git cleanup-branches` or `git-cleanup-branches`. See --help.
+
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: git cleanup-branches [options]
+
+Pick local branches and worktrees to delete. Branches already merged into the
+base branch (fast-forward, squash merge, or a merged GitHub PR) are
+preselected, unless their worktree has uncommitted changes.
+
+Options:
+  -n, --dry-run    show what would be deleted, change nothing
+  -o, --offline    skip `git fetch --prune` and the GitHub PR lookup
+  -b, --base REF   compare against REF (default: <remote>/<default branch>)
+  -h, --help       show this help
+
+Keys:
+  up/down, j/k   move           space   toggle
+  a              select all     n       select none
+  m              reset to merged        enter   continue
+  g/G, PgUp/PgDn jump           q/esc   quit
+
+Tags:
+  merged          tip is reachable from the base branch
+  squash-merged   the branch's combined change is already in the base branch
+  PR #N ...       state of the branch's GitHub pull request (needs gh)
+  gone            upstream branch was deleted on the remote
+  N unpushed      commits not on the upstream branch
+  local only      no upstream branch
+  worktree        checked out in a worktree
+  dirty           that worktree has uncommitted or untracked changes
+  submodule ...   a submodule in that worktree has commits on no remote
+EOF
+}
+
+die() { printf 'git-cleanup-branches: %s\n' "$*" >&2; exit 1; }
+
+((BASH_VERSINFO[0] >= 4)) || die "needs bash 4 or newer (found $BASH_VERSION)"
+
+dry_run=0 online=1 base=""
+while (($#)); do
+  case $1 in
+    -n|--dry-run) dry_run=1 ;;
+    -o|--offline) online=0 ;;
+    -b|--base) [[ $# -ge 2 ]] || die "--base needs a ref"; base=$2; shift ;;
+    --base=*) base=${1#--base=} ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1 (see --help)" ;;
+  esac
+  shift
+done
+
+[[ -t 0 && -t 1 ]] || die "needs an interactive terminal"
+git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+
+if [[ -z ${NO_COLOR-} ]]; then
+  R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[34m' C=$'\e[36m'
+  D=$'\e[2m' BOLD=$'\e[1m' N=$'\e[0m'
+else
+  R="" G="" Y="" B="" C="" D="" BOLD="" N=""
+fi
+
+status() { printf '\r\e[K%s' "$*" >&2; }
+
+# --- repository context -----------------------------------------------------
+
+current=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+cur_wt=$(git rev-parse --show-toplevel 2>/dev/null || true)
+
+remote=""
+if git remote | grep -qx origin; then remote=origin; else remote=$(git remote | head -n1); fi
+
+if ((online)) && [[ -n $remote ]]; then
+  status "Fetching $remote..."
+  git fetch --prune --quiet "$remote" || printf '\n%swarning:%s fetch failed; using local state\n' "$Y" "$N" >&2
+fi
+
+default=""
+if [[ -n $remote ]]; then
+  default=$(git symbolic-ref --quiet --short "refs/remotes/$remote/HEAD" 2>/dev/null || true)
+  default=${default#"$remote"/}
+fi
+if [[ -z $default ]]; then
+  for b in main master trunk develop; do
+    git show-ref -q --verify "refs/heads/$b" && { default=$b; break; }
+  done
+fi
+if [[ -z $base ]]; then
+  [[ -n $default ]] || die "cannot determine the default branch; pass --base"
+  if [[ -n $remote ]] && git show-ref -q --verify "refs/remotes/$remote/$default"; then
+    base="$remote/$default"
+  else
+    base=$default
+  fi
+fi
+git rev-parse -q --verify "$base^{commit}" >/dev/null || die "base '$base' is not a commit"
+
+# --- worktrees --------------------------------------------------------------
+
+declare -A wt_path=() wt_locked=() wt_stale=()
+det_paths=() det_heads=() det_locked=()
+main_wt="" main_branch="" have_stale=0
+
+{
+  path="" head="" br="" detached=0 locked=0 prunable=0
+  while IFS= read -r line; do
+    case $line in
+      "worktree "*) path=${line#worktree } ;;
+      "HEAD "*) head=${line#HEAD } ;;
+      "branch "*) br=${line#branch refs/heads/} ;;
+      detached) detached=1 ;;
+      locked*) locked=1 ;;
+      prunable*) prunable=1 ;;
+      "")
+        if [[ -n $path ]]; then
+          ((prunable)) && have_stale=1
+          if [[ -z $main_wt ]]; then
+            main_wt=$path main_branch=$br
+          elif [[ $path != "$cur_wt" ]]; then
+            if [[ -n $br ]]; then
+              wt_path[$br]=$path wt_locked[$br]=$locked wt_stale[$br]=$prunable
+            elif ((detached)); then
+              det_paths+=("$path") det_heads+=("$head") det_locked+=("$locked")
+            fi
+          fi
+        fi
+        path="" head="" br="" detached=0 locked=0 prunable=0
+        ;;
+    esac
+  done
+} < <(git worktree list --porcelain; echo)
+
+repo_name=$(basename "${main_wt:-$(git rev-parse --git-common-dir)}")
+
+relpath() {
+  local p=$1
+  if [[ -n $main_wt && $p == "$main_wt"/* ]]; then p=${p#"$main_wt"/}
+  elif [[ -n $main_wt && $p == "${main_wt%/*}"/* ]]; then p="../${p#"${main_wt%/*}"/}"
+  elif [[ $p == "$HOME"/* ]]; then p="~/${p#"$HOME"/}"; fi
+  REPLY=$p
+}
+
+# Succeeds if removing the worktree would lose work; REPLY gets the tag text.
+# Initialised submodules' repositories live inside the worktree's git dir, so
+# commits there that no remote has are lost too.
+worktree_changes() {
+  local sub
+  if [[ -n $(git -C "$1" status --porcelain --ignore-submodules=none 2>/dev/null | head -n1) ]]; then
+    REPLY="dirty"; return 0
+  fi
+  while IFS= read -r sub; do
+    if [[ -n $(git -C "$1/$sub" log --branches --tags --not --remotes --format=%h -n1 2>/dev/null) ]]; then
+      REPLY="submodule $sub unpushed"; return 0
+    fi
+  done < <(git -C "$1" submodule foreach --quiet --recursive 'echo "$displaypath"' 2>/dev/null)
+  return 1
+}
+
+# --- GitHub pull requests ---------------------------------------------------
+
+declare -A pr_state=() pr_num=() pr_oid=()
+if ((online)) && command -v gh >/dev/null 2>&1 &&
+   [[ $(git remote get-url "$remote" 2>/dev/null) == *github* ]]; then
+  status "Looking up pull requests..."
+  rank() { case $1 in OPEN) REPLY=3 ;; MERGED) REPLY=2 ;; *) REPLY=1 ;; esac; }
+  while IFS=$'\x1f' read -r h s num oid; do
+    [[ -n $h ]] || continue
+    rank "$s"; new=$REPLY
+    if [[ -n ${pr_state[$h]-} ]]; then rank "${pr_state[$h]}"; ((new > REPLY)) || continue; fi
+    pr_state[$h]=$s pr_num[$h]=$num pr_oid[$h]=$oid
+  done < <(GH_PROMPT_DISABLED=1 gh pr list --state all --limit 500 \
+             --json headRefName,state,number,headRefOid \
+             --jq '.[] | [.headRefName, .state, (.number|tostring), .headRefOid] | join("\u001f")' \
+             2>/dev/null)
+fi
+
+# --- analysis ---------------------------------------------------------------
+
+now=$(date +%s)
+age() {
+  local d=$((now - $1))
+  if ((d < 3600)); then REPLY="$((d / 60))m"
+  elif ((d < 86400)); then REPLY="$((d / 3600))h"
+  elif ((d < 86400 * 14)); then REPLY="$((d / 86400))d"
+  elif ((d < 86400 * 60)); then REPLY="$((d / 604800))w"
+  elif ((d < 86400 * 365)); then REPLY="$((d / 2592000))mo"
+  else REPLY="$((d / 31536000))y"; fi
+}
+
+# True if the branch's net change since its merge base is already in $base
+# (detects squash and rebase merges).
+squash_merged() {
+  local mb tmp
+  mb=$(git merge-base "$base" "$1" 2>/dev/null) || return 1
+  tmp=$(GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x \
+        git commit-tree "$1^{tree}" -p "$mb" -m _ 2>/dev/null) || return 1
+  [[ $(git cherry "$base" "$tmp" 2>/dev/null) == -* ]]
+}
+
+# Item fields, indexed together.
+KIND=() NAME=() WPATH=() SHA=() SUBJ=() AGE=() TAGS=() SAFE=() DIRTY=() LOCK=() PRE=() SEL=()
+pre_idx=() rest_idx=()
+
+add_item() { # kind name path sha subject age tags safe dirty lock pre
+  local i=${#KIND[@]}
+  KIND[i]=$1 NAME[i]=$2 WPATH[i]=$3 SHA[i]=$4 SUBJ[i]=$5 AGE[i]=$6
+  TAGS[i]=$7 SAFE[i]=$8 DIRTY[i]=$9 LOCK[i]=${10} PRE[i]=${11}
+  if ((${11})); then pre_idx+=("$i"); else rest_idx+=("$i"); fi
+}
+
+mapfile -t refs < <(git for-each-ref --sort=-committerdate \
+  --format='%(refname:lstrip=2)%1f%(objectname)%1f%(committerdate:unix)%1f%(upstream:short)%1f%(upstream:track)%1f%(contents:subject)' \
+  refs/heads)
+
+total=${#refs[@]} k=0
+for ref in "${refs[@]}"; do
+  IFS=$'\x1f' read -r name sha ts upstream track subject <<<"$ref"
+  ((k++))
+  [[ $name == "$current" || $name == "$default" || $name == "$main_branch" ]] && continue
+  status "Analyzing branches... $k/$total"
+
+  tags=() safe=0 open=0 dirty="" lock="" path=""
+  if git merge-base --is-ancestor "$sha" "$base" 2>/dev/null; then
+    safe=1 tags+=("g:merged")
+  elif squash_merged "$sha"; then
+    safe=1 tags+=("g:squash-merged")
+  fi
+
+  case ${pr_state[$name]-} in
+    OPEN) open=1 tags+=("b:PR #${pr_num[$name]} open") ;;
+    MERGED)
+      oid=${pr_oid[$name]}
+      if [[ $sha == "$oid" ]] || git merge-base --is-ancestor "$sha" "$oid" 2>/dev/null; then
+        safe=1 tags+=("g:PR #${pr_num[$name]} merged")
+      else
+        tags+=("y:PR #${pr_num[$name]} merged, newer local commits")
+      fi ;;
+    CLOSED) tags+=("y:PR #${pr_num[$name]} closed") ;;
+  esac
+
+  if [[ $track == *gone* ]]; then
+    tags+=("y:gone")
+  elif [[ -z $upstream ]]; then
+    ((safe)) || tags+=("d:local only")
+  elif [[ $track =~ ahead\ ([0-9]+) ]]; then
+    ((safe)) || tags+=("r:${BASH_REMATCH[1]} unpushed")
+  fi
+
+  if [[ -n ${wt_path[$name]-} ]]; then
+    if ((${wt_stale[$name]})); then
+      tags+=("d:stale worktree")
+    else
+      path=${wt_path[$name]}
+      tags+=("c:worktree")
+      if worktree_changes "$path"; then dirty=$REPLY tags+=("r:$REPLY"); fi
+      if ((${wt_locked[$name]})); then lock="its worktree is locked (git worktree unlock)"; tags+=("y:locked"); fi
+    fi
+  fi
+
+  pre=0
+  ((safe && !open)) && [[ -z $dirty$lock ]] && pre=1
+  age "$ts"
+  add_item b "$name" "$path" "$sha" "$subject" "$REPLY" "$(IFS='|'; echo "${tags[*]}")" \
+    "$safe" "$dirty" "$lock" "$pre"
+done
+
+for j in "${!det_paths[@]}"; do
+  path=${det_paths[j]} sha=${det_heads[j]}
+  status "Analyzing worktrees..."
+  tags=("c:detached") safe=0 dirty="" lock=""
+  if git merge-base --is-ancestor "$sha" "$base" 2>/dev/null; then safe=1 tags+=("g:merged"); fi
+  if worktree_changes "$path"; then dirty=$REPLY tags+=("r:$REPLY"); fi
+  ((${det_locked[j]})) && { lock="worktree is locked (git worktree unlock)"; tags+=("y:locked"); }
+  pre=0; ((safe)) && [[ -z $dirty$lock ]] && pre=1
+  read -r ts subject < <(git log -1 --format='%ct %s' "$sha")
+  age "$ts"; agev=$REPLY
+  relpath "$path"
+  add_item w "$REPLY" "$path" "$sha" "$subject" "$agev" \
+    "$(IFS='|'; echo "${tags[*]}")" "$safe" "$dirty" "$lock" "$pre"
+done
+status ""
+
+order=("${pre_idx[@]}" "${rest_idx[@]}")
+n=${#order[@]}
+if ((n == 0)); then
+  echo "Nothing to clean up: no branches besides ${current:-HEAD}${default:+ and $default}."
+  exit 0
+fi
+
+namew=4
+for i in "${order[@]}"; do
+  SEL[i]=${PRE[i]}
+  ((${#NAME[i]} > namew)) && namew=${#NAME[i]}
+done
+
+# --- picker -----------------------------------------------------------------
+
+render_tags() { # tags maxwidth -> REPLY
+  local -a parts
+  local out="" w=0 t c text sep=" ${D}·${N} "
+  IFS='|' read -ra parts <<<"$1"
+  for t in "${parts[@]}"; do
+    text=${t#*:}
+    if ((w + ${#text} + (w ? 3 : 0) > $2)); then ((w < $2)) && out+="${D}…${N}"; break; fi
+    ((w)) && { out+=$sep; ((w += 3)); }
+    case ${t%%:*} in g) c=$G ;; y) c=$Y ;; r) c=$R ;; b) c=$B ;; c) c=$C ;; *) c=$D ;; esac
+    out+="$c$text$N"; ((w += ${#text}))
+  done
+  REPLY=$out
+}
+
+cur=0 top=0 list_h=1 msg=""
+
+draw() {
+  local rows cols nw i x idx name box line count=0 detail help
+  read -r rows cols < <(stty size </dev/tty 2>/dev/null)
+  ((${rows:-0} > 0)) || rows=24
+  ((${cols:-0} > 0)) || cols=80
+  list_h=$((rows - 5)); ((list_h < 1)) && list_h=1
+  ((cur < top)) && top=$cur
+  ((cur >= top + list_h)) && top=$((cur - list_h + 1))
+  nw=$namew; ((nw > cols / 2)) && nw=$((cols / 2)); ((nw < 8)) && nw=8
+
+  local buf=$'\e[H'
+  buf+="${BOLD}Clean up branches${N} ${D}in${N} $repo_name ${D}· base${N} $base"
+  ((dry_run)) && buf+=" ${Y}(dry run)${N}"
+  buf+=$'\e[K\n\e[K\n'
+  for ((x = top; x < top + list_h; x++)); do
+    if ((x < n)); then
+      idx=${order[x]}
+      name=${NAME[idx]}
+      ((${#name} > nw)) && name="${name:0:nw-1}…"
+      printf -v name '%-*s' "$nw" "$name"
+      if [[ -n ${LOCK[idx]} ]]; then box="${D}[-]${N}"
+      elif ((SEL[idx])); then box="${G}[x]${N}"
+      else box="[ ]"; fi
+      if ((x == cur)); then line="${BOLD}❯${N} $box ${BOLD}$name${N}"
+      else line="  $box $name"; fi
+      render_tags "${TAGS[idx]}" $((cols - nw - 14))
+      printf -v line '%s  %s%4s%s  %s' "$line" "$D" "${AGE[idx]}" "$N" "$REPLY"
+      buf+=$line
+    fi
+    buf+=$'\e[K\n'
+  done
+
+  for idx in "${order[@]}"; do ((SEL[idx])) && ((count++)); done
+  idx=${order[cur]}
+  detail="${SHA[idx]:0:8} ${SUBJ[idx]}"
+  if [[ -n ${WPATH[idx]} && ${KIND[idx]} == b ]]; then relpath "${WPATH[idx]}"; detail+="  [$REPLY]"; fi
+  ((${#detail} > cols)) && detail="${detail:0:cols-1}…"
+  help="space toggle · a all · n none · m merged · enter continue · q quit"
+  ((${#help} + 16 > cols)) && help="space · a · n · m · enter · q"
+
+  buf+="${msg:+$Y$msg$N}"$'\e[K\n'
+  buf+="${D}$detail${N}"$'\e[K\n'
+  buf+="${D}$help${N}  ${BOLD}$count/$n selected${N}"$'\e[K\e[J'
+  printf '%s' "$buf"
+  msg=""
+}
+
+saved_stty=""
+restore() {
+  [[ -n $saved_stty ]] || return 0
+  printf '\e[?25h\e[?1049l'
+  stty "$saved_stty" </dev/tty 2>/dev/null
+  saved_stty=""
+}
+trap restore EXIT
+trap 'exit 130' INT TERM
+
+pick() {
+  local key rest idx
+  saved_stty=$(stty -g </dev/tty)
+  stty -echo </dev/tty
+  printf '\e[?1049h\e[?25l\e[H\e[2J'
+  trap draw WINCH
+  while :; do
+    draw
+    IFS= read -rsn1 key
+    case $? in 0) ;; 1) return 1 ;; *) continue ;; esac
+    if [[ $key == $'\e' ]]; then
+      IFS= read -rsn2 -t 0.05 rest && key+=$rest
+      [[ ${rest-} == \[[0-9] ]] && IFS= read -rsn1 -t 0.05 rest && key+=$rest
+    fi
+    case $key in
+      $'\e[A'|$'\eOA'|k) ((cur > 0)) && ((cur--)) ;;
+      $'\e[B'|$'\eOB'|j) ((cur < n - 1)) && ((cur++)) ;;
+      $'\e[5~') cur=$((cur - list_h)); ((cur < 0)) && cur=0 ;;
+      $'\e[6~') cur=$((cur + list_h)); ((cur > n - 1)) && cur=$((n - 1)) ;;
+      g|$'\e[H') cur=0 ;;
+      G|$'\e[F') cur=$((n - 1)) ;;
+      ' ')
+        idx=${order[cur]}
+        if [[ -n ${LOCK[idx]} ]]; then msg="Can't select ${NAME[idx]}: ${LOCK[idx]}"
+        else SEL[idx]=$((1 - SEL[idx])); ((cur < n - 1)) && ((cur++)); fi ;;
+      a) for idx in "${order[@]}"; do [[ -n ${LOCK[idx]} ]] || SEL[idx]=1; done ;;
+      n) for idx in "${order[@]}"; do SEL[idx]=0; done ;;
+      m) for idx in "${order[@]}"; do SEL[idx]=${PRE[idx]}; done ;;
+      '') trap - WINCH; restore; return 0 ;;
+      q|$'\e') trap - WINCH; restore; return 1 ;;
+    esac
+  done
+}
+
+# --- confirm and delete -----------------------------------------------------
+
+while :; do
+  pick || { echo "Cancelled; nothing deleted."; exit 0; }
+
+  selected=()
+  for i in "${order[@]}"; do ((SEL[i])) && selected+=("$i"); done
+  if ((${#selected[@]} == 0)); then echo "Nothing selected; nothing deleted."; exit 0; fi
+
+  risky=0
+  echo "${BOLD}Will delete:${N}"
+  for i in "${selected[@]}"; do
+    warn=()
+    ((SAFE[i])) || warn+=("not merged into $base")
+    case ${DIRTY[i]} in
+      "") ;;
+      dirty) warn+=("uncommitted changes will be lost") ;;
+      *) sub=${DIRTY[i]#submodule }; warn+=("unpushed commits in submodule ${sub% unpushed} will be lost") ;;
+    esac
+    ((${#warn[@]})) && ((risky++))
+    if [[ ${KIND[i]} == b ]]; then
+      printf '  branch    %s %s(%s)%s' "${NAME[i]}" "$D" "${SHA[i]:0:8}" "$N"
+      [[ -n ${WPATH[i]} ]] && { relpath "${WPATH[i]}"; printf ' + worktree %s' "$REPLY"; }
+    else
+      printf '  worktree  %s %s(detached at %s)%s' "${NAME[i]}" "$D" "${SHA[i]:0:8}" "$N"
+    fi
+    if ((${#warn[@]})); then
+      w=${warn[0]}; ((${#warn[@]} > 1)) && w+="; ${warn[1]}"
+      printf '  %s! %s%s' "$R" "$w" "$N"
+    fi
+    echo
+  done
+
+  if ((dry_run)); then echo "${Y}Dry run; nothing deleted.${N}"; exit 0; fi
+
+  echo
+  if ((risky)); then
+    printf '%s%d selected item(s) may lose work.%s Type "yes" to delete, "b" to go back: ' "$R" "$risky" "$N"
+    read -r answer
+    [[ $answer == yes ]] && break
+  else
+    printf 'Delete? [y/N/b(ack)] '
+    read -r answer
+    [[ $answer == [yY]* ]] && break
+  fi
+  [[ $answer == [bB]* ]] || { echo "Cancelled; nothing deleted."; exit 0; }
+done
+
+((have_stale)) && git worktree prune
+
+failed=0 deleted=0 removed=0
+for i in "${selected[@]}"; do
+  if [[ -n ${WPATH[i]} ]]; then
+    # --force: git refuses worktrees with initialised submodules otherwise.
+    # Changes were checked above and confirmed by the user.
+    args=(worktree remove --force)
+    relpath "${WPATH[i]}"
+    if git "${args[@]}" "${WPATH[i]}"; then
+      echo "Removed worktree $REPLY"; ((removed++))
+    else
+      echo "${R}Failed to remove worktree $REPLY${N}"; ((failed++)); continue
+    fi
+  fi
+  if [[ ${KIND[i]} == b ]]; then
+    if git branch -D "${NAME[i]}"; then ((deleted++)); else ((failed++)); fi
+  fi
+done
+
+echo
+echo "Deleted $deleted branch(es), removed $removed worktree(s)."
+((failed)) && echo "${R}$failed operation(s) failed.${N}"
+((deleted)) && echo "${D}Restore a branch with: git branch <name> <sha>${N}"
+((failed == 0))
