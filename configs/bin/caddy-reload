@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-
-set -e
-
-sudo -E docker compose exec -w /etc/caddy caddy caddy reload
-
